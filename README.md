@@ -6,12 +6,14 @@ A reinforcement learning environment where a language model learns to use tools.
 
 Model: Qwen2.5-Coder-1.5B-Instruct on two free Kaggle T4 GPUs.
 
-| | Correct on 979 test tasks |
-|---|---|
-| Before training | 34.0% |
-| After training | Not finished yet |
+| | Validation (200 tasks, 14 databases not used for training) | Test (979 tasks, 20 other databases) |
+|---|---|---|
+| Before training | 25.0% | 34.0% |
+| After 30 steps | 43.0% | |
+| After 60 steps | 46.5% | |
+| Final | Still training | Still training |
 
-The after score will be added here whether or not training helps.
+Interim results from December 30, 2026. The validation set also picks the best checkpoint, so the test score is the one to trust. It will be added here whether or not training helps.
 
 ## Use it
 
