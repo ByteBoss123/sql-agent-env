@@ -55,3 +55,18 @@ def test_update_raises_probability_of_rewarded_reply(model):
     for _ in range(10):
         update(model, opt, sc, [good, bad], [0.5, -0.5], contextlib.nullcontext, 0)
     assert f(good) - f(bad) > d0 + 0.1
+
+
+def test_checkpointed_update_gives_same_result(model):
+    """Gradient checkpointing saves memory; it must not change the update."""
+    import copy
+    seqs = [([5, 6, 20, 21], [0, 0, 1, 1]), ([5, 6, 30, 31, 9], [0, 0, 1, 1, 1])]
+    twin, out = copy.deepcopy(model), []
+    twin.enable_input_require_grads()
+    twin.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    for m in (model, twin):
+        opt = torch.optim.SGD([p for p in m.parameters() if p.requires_grad], lr=1.0)
+        update(m, opt, torch.amp.GradScaler("cuda", enabled=False), seqs, [0.5, -0.5], contextlib.nullcontext, 0)
+        assert not m.training
+        out.append(torch.cat([p.detach().flatten() for p in m.parameters() if p.requires_grad]))
+    assert torch.allclose(out[0], out[1], atol=1e-6)

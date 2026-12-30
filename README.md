@@ -4,7 +4,14 @@ A reinforcement learning environment where a language model learns to use tools.
 
 ## Results
 
-**Training is still running** (started December 30, 2026; Qwen2.5-Coder-1.5B-Instruct with LoRA on two free Kaggle T4 GPUs). Before training, the model answered 25% of the 200 validation tasks correctly. The before and after scores on the 979 test tasks will be added here, whether or not training helps.
+Model: Qwen2.5-Coder-1.5B-Instruct on two free Kaggle T4 GPUs.
+
+| | Correct on 979 test tasks |
+|---|---|
+| Before training | 34.0% |
+| After training | Not finished yet |
+
+The after score will be added here whether or not training helps.
 
 ## Use it
 

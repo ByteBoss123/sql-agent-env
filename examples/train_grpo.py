@@ -95,8 +95,11 @@ def microbatches(seqs, budget):
         yield cur
 
 
-def update(model, opt, scaler, seqs, adv, amp, pad, budget=5000, norm_tokens=100.0, clip=1.0, world=1):
+def update(model, opt, scaler, seqs, adv, amp, pad, budget=3000, norm_tokens=100.0, clip=1.0, world=1):
     opt.zero_grad(set_to_none=True)
+    model.train()                        # needed for gradient checkpointing; LoRA dropout is 0
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()         # give back the generation cache first
     dev = next(model.parameters()).device
     n, tot = len(seqs), 0.0
     for mb in microbatches(seqs, budget):
@@ -127,6 +130,7 @@ def update(model, opt, scaler, seqs, adv, amp, pad, budget=5000, norm_tokens=100
     gn = torch.nn.utils.clip_grad_norm_(params, clip)
     scaler.step(opt)
     scaler.update()
+    model.eval()
     return tot, float(gn)
 
 
@@ -199,6 +203,9 @@ def main():
     for p in model.parameters():
         if p.requires_grad:
             p.data = p.data.float()
+    model.enable_input_require_grads()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.eval()
     torch.manual_seed(a.seed + 1000 * (rank + 1))
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.0)
@@ -248,7 +255,7 @@ def main():
             dist.all_reduce(stat)
         s = stat.tolist()
         rec = dict(step=step, reward=round(s[0] / s[3], 4), correct=round(s[1] / s[3], 4), invalid=round(s[2] / s[3], 4), useful_groups=int(s[4]),
-                   grad_norm=round(gn, 4), gen_s=round(tg, 1), step_s=round(time.time() - ts, 1))
+                   grad_norm=round(gn, 4), gen_s=round(tg, 1), peak_gb=round(torch.cuda.max_memory_allocated() / 1e9, 1) if cuda else 0, step_s=round(time.time() - ts, 1))
         log["train"].append(rec)
         if step % 5 == 0 or step == 1:
             say(rec)
