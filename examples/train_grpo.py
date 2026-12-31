@@ -16,9 +16,9 @@ NEUTRAL = dict(repetition_penalty=1.0, top_k=0, top_p=1.0)
 class Policy:
     """Keeps one growing token stream per conversation, so training sees exactly the tokens that were sampled."""
 
-    def __init__(self, model, tok, device, max_new=160, max_ctx=2600, chunk=32):
+    def __init__(self, model, tok, device, max_new=160, chunk=32, gen_tokens=40_000):
         self.m, self.tok, self.dev = model, tok, device
-        self.max_new, self.max_ctx, self.chunk = max_new, max_ctx, chunk
+        self.max_new, self.chunk, self.gen_tokens = max_new, chunk, gen_tokens
         self.end = tok.convert_tokens_to_ids("<|im_end|>")
         self.pad = tok.pad_token_id if tok.pad_token_id is not None else self.end
         self.sample = True
@@ -45,26 +45,39 @@ class Policy:
         out = [None] * len(batch)
         ctx = [self._extend(m) for m in batch]
         order = sorted(range(len(batch)), key=lambda i: len(ctx[i]))
-        for s in range(0, len(order), self.chunk):
-            idx = order[s:s + self.chunk]
-            L = max(len(ctx[i]) for i in idx)
-            ids = torch.full((len(idx), L), self.pad, device=self.dev)
-            att = torch.zeros_like(ids)
-            for r, i in enumerate(idx):
-                ids[r, L - len(ctx[i]):] = torch.tensor(ctx[i], device=self.dev)
-                att[r, L - len(ctx[i]):] = 1
-            kw = dict(do_sample=True, temperature=1.0, **NEUTRAL) if self.sample else dict(do_sample=False, repetition_penalty=1.0, temperature=None, top_p=None, top_k=None)
-            g = self.m.generate(input_ids=ids, attention_mask=att, max_new_tokens=self.max_new,
-                                eos_token_id=self.end, pad_token_id=self.pad, **kw)[:, L:].tolist()
-            for i, seq in zip(idx, g):
+        while order:
+            n = 1                               # longest sequence is last, so check the padded size as the batch grows
+            while n < min(self.chunk, len(order)) and (n + 1) * (len(ctx[order[n]]) + self.max_new) <= self.gen_tokens:
+                n += 1
+            idx, order = order[:n], order[n:]
+            for i, seq in zip(idx, self._generate([ctx[i] for i in idx])):
                 hit = self.end in seq
                 seq = seq[:seq.index(self.end) + 1] if hit else seq
                 k = id(batch[i])
-                a, m, n = self.streams[k]
+                a, m, c = self.streams[k]
                 # a cut-off reply still needs its end marker in the context, but it was not sampled: mask 0
-                self.streams[k] = (a + seq + ([] if hit else [self.end]), m + [1] * len(seq) + ([] if hit else [0]), n)
+                self.streams[k] = (a + seq + ([] if hit else [self.end]), m + [1] * len(seq) + ([] if hit else [0]), c)
                 out[i] = self.tok.decode(seq, skip_special_tokens=True)
         return out
+
+    def _generate(self, seqs):
+        L = max(map(len, seqs))
+        ids = torch.full((len(seqs), L), self.pad, device=self.dev)
+        att = torch.zeros_like(ids)
+        for r, x in enumerate(seqs):
+            ids[r, L - len(x):] = torch.tensor(x, device=self.dev)
+            att[r, L - len(x):] = 1
+        kw = dict(do_sample=True, temperature=1.0, **NEUTRAL) if self.sample else dict(do_sample=False, repetition_penalty=1.0, temperature=None, top_p=None, top_k=None)
+        try:
+            return self.m.generate(input_ids=ids, attention_mask=att, max_new_tokens=self.max_new, eos_token_id=self.end,
+                                   pad_token_id=self.pad, **kw)[:, L:].tolist()
+        except torch.OutOfMemoryError:
+            if len(seqs) == 1:
+                raise
+        del ids, att                            # outside the except block, so the failed call's tensors are freed
+        torch.cuda.empty_cache()
+        h = len(seqs) // 2
+        return self._generate(seqs[:h]) + self._generate(seqs[h:])
 
     def pop(self, episode):
         a, m, _ = self.streams.pop(id(episode.messages))
@@ -180,6 +193,8 @@ def main():
     ap.add_argument("--n-test", type=int, default=0, help="0 = all")
     ap.add_argument("--max-hours", type=float, default=6.0, help="stop training after this long")
     ap.add_argument("--max-new", type=int, default=160)
+    ap.add_argument("--phase", choices=["train", "test"], required=True,
+                    help="train: tune on validation and save the best adapter. test: score base model and saved adapter on the test set")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -198,6 +213,22 @@ def main():
     tok = AutoTokenizer.from_pretrained(a.model)
     model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.float16 if cuda else torch.float32, attn_implementation="sdpa").to(dev)
     torch.manual_seed(a.seed)
+    if a.phase == "test":
+        adapter = out / "adapter"
+        if not adapter.exists():
+            raise SystemExit("no saved adapter: training never beat the base model on validation")
+        from peft import PeftModel
+        model = PeftModel.from_pretrained(model, str(adapter)).eval()
+        policy = Policy(model, tok, dev, a.max_new)
+        test, _ = load_spider(a.data, "dev")
+        if a.n_test:
+            random.Random(a.seed).shuffle(test); test = test[:a.n_test]
+        say("TEST after", summary(evaluate(policy, test, rank, world, out / "test_after.jsonl")))
+        with model.disable_adapter():
+            say("TEST before", summary(evaluate(policy, test, rank, world, out / "test_before.jsonl")))
+        if world > 1:
+            dist.barrier(); dist.destroy_process_group()
+        return
     model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, task_type="CAUSAL_LM",
                            target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]))
     for p in model.parameters():
@@ -214,22 +245,16 @@ def main():
     policy = Policy(model, tok, dev, a.max_new)
 
     train, _ = load_spider(a.data, "train")
-    test, _ = load_spider(a.data, "dev")
     dbs = sorted({t.db_id for t in train}); random.Random(a.seed).shuffle(dbs)
     val_dbs = set(dbs[:14])
     val = [t for t in train if t.db_id in val_dbs]; random.Random(a.seed).shuffle(val); val = val[:a.n_val]
     train = [t for t in train if t.db_id not in val_dbs]
-    if a.n_test:
-        random.Random(a.seed).shuffle(test); test = test[:a.n_test]
-    say(f"train {len(train)} tasks, val {len(val)} ({len(val_dbs)} other databases), test {len(test)} | {world} process(es) on {dev}")
+    say(f"train {len(train)} tasks, val {len(val)} ({len(val_dbs)} other databases) | {world} process(es) on {dev}")
 
-    t0 = time.time()
     base_val = summary(evaluate(policy, val, rank, world)); say("step 0 val", base_val)
     log = dict(config=vars(a), world=world, gpu=torch.cuda.get_device_name() if cuda else "cpu", trainable=sum(p.numel() for p in params),
                val=[dict(step=0, **base_val)], train=[])
-    before = summary(evaluate(policy, test, rank, world, out / "test_before.jsonl")); log["test_before"] = before
-    say("TEST before", before, f"{(time.time() - t0) / 60:.1f} min")
-    best, best_sd = base_val["accuracy"], None
+    best = base_val["accuracy"]
     rng = random.Random(a.seed + 7)
     order, pos, t1 = [], 0, time.time()
     for step in range(1, a.steps + 1):
@@ -238,6 +263,8 @@ def main():
             order, pos = rng.sample(train, len(train)), 0
         mine = order[pos:pos + need][rank::world]; pos += need
         model.eval()                                 # LoRA dropout is 0; eval keeps generation deterministic in structure
+        if cuda:
+            torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
         ts = time.time()
         eps = rollout([t for t in mine for _ in range(a.group)], policy)
         seqs = [policy.pop(e) for e in eps]
@@ -266,21 +293,15 @@ def main():
             v = summary(evaluate(policy, val, rank, world)); log["val"].append(dict(step=step, **v)); say(f"step {step} val", v)
             if v["accuracy"] > best:
                 best, log["best_step"] = v["accuracy"], step
-                best_sd = {n: p.detach().cpu().clone() for n, p in model.named_parameters() if p.requires_grad}
+                if rank == 0:
+                    model.save_pretrained(out / "adapter")   # on disk at once, so a later crash can't lose it
             if rank == 0:
                 (out / "log.json").write_text(json.dumps(log, indent=1))
         if stop > 0:
             break
     log["train_minutes"] = round((time.time() - t1) / 60, 1)
-    if best_sd:
-        for n, p in model.named_parameters():
-            if n in best_sd:
-                p.data.copy_(best_sd[n].to(p.device))
-    after = summary(evaluate(policy, test, rank, world, out / "test_after.jsonl")); log["test_after"] = after
-    say("TEST after (best validation step", log.get("best_step", 0), ")", after)
     if rank == 0:
         (out / "log.json").write_text(json.dumps(log, indent=1))
-        model.save_pretrained(out / "adapter")
     if world > 1:
         dist.barrier(); dist.destroy_process_group()
 

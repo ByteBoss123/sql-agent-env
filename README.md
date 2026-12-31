@@ -11,9 +11,9 @@ Model: Qwen2.5-Coder-1.5B-Instruct on two free Kaggle T4 GPUs.
 | Before training | 25.0% | 34.0% |
 | After 30 steps | 43.0% | |
 | After 60 steps | 46.5% | |
-| Final | Still training | Still training |
+| Final | Rerunning | Rerunning |
 
-Interim results from December 30, 2026. The validation set also picks the best checkpoint, so the test score is the one to trust. It will be added here whether or not training helps.
+Interim results from December 30, 2026. That run ran out of GPU memory near step 80, before the final test, and its weights were not saved. The trainer now splits batches that do not fit and saves the best checkpoint to disk, and the run has been restarted. The validation set also picks the best checkpoint, so the test score is the one to trust. It will be added here whether or not training helps.
 
 ## Use it
 
@@ -66,7 +66,8 @@ Only the first row counts as success in any reported accuracy.
 
 ```bash
 pip install -e ".[train]"
-torchrun --standalone --nproc_per_node=2 examples/train_grpo.py --data spider_data --out results
+torchrun --standalone --nproc_per_node=2 examples/train_grpo.py --data spider_data --out results --phase train
+torchrun --standalone --nproc_per_node=2 examples/train_grpo.py --data spider_data --out results --phase test
 python examples/analyze.py results
 ```
 

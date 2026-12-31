@@ -70,3 +70,27 @@ def test_checkpointed_update_gives_same_result(model):
         assert not m.training
         out.append(torch.cat([p.detach().flatten() for p in m.parameters() if p.requires_grad]))
     assert torch.allclose(out[0], out[1], atol=1e-6)
+
+
+def test_out_of_memory_batch_is_split_not_fatal(model):
+    pol = Policy(model, Tok(), "cpu", max_new=3)
+    pol.sample = False
+    seqs = [[5, 6, 7], [9, 8, 7, 6], [5, 5], [11, 12, 13]]
+    want, real, sizes = [pol._generate([x])[0] for x in seqs], model.generate, []
+
+    def tight(**kw):
+        sizes.append(len(kw["input_ids"]))
+        if sizes[-1] > 1:
+            raise torch.OutOfMemoryError("pretend")
+        return real(**kw)
+    model.generate = tight
+    assert pol._generate(seqs) == want and sizes == [4, 2, 1, 1, 2, 1, 1]
+
+
+def test_batches_respect_token_budget(model):
+    pol, sizes = Policy(model, Tok(), "cpu", max_new=4, gen_tokens=600), []
+    real = pol._generate
+    pol._generate = lambda q: sizes.append((len(q), max(map(len, q)))) or real(q)
+    msgs = [[{"role": "user", "content": "x" * n}] for n in (10, 200, 30, 400, 50)]
+    assert all(isinstance(o, str) for o in pol(msgs))
+    assert sum(n for n, _ in sizes) == 5 and all(n == 1 or n * (L + 4) <= 600 for n, L in sizes)
